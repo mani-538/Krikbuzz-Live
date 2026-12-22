@@ -169,6 +169,13 @@ Returns every ball event for match `:id` whose sequence number is strictly great
   - `404 Not Found`: Match `:id` does not exist.
   - `422 Unprocessable Entity`: Invalid `since` parameter.
 
+- **Ball Field Semantics**:
+  - `over`: Zero-based over index (`0` = first over, `1` = second over, `8` = ninth over), matching `balls.over_number`.
+  - `delivery_number`: Sequential delivery attempt within the over (`>= 1`), including wides and no-balls.
+  - `legal_ball_number`: `1`–`6` for legal deliveries (`is_legal: true`); `null` for illegal deliveries (`is_legal: false`).
+  - Run components (`batter_runs`, `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs`, `penalty_runs`) are returned individually alongside `total_runs` and `bowler_conceded_runs`.
+  - `total_runs` equals the sum of all six run components. `wide_runs` includes the base wide penalty; `no_ball_runs` records the no-ball penalty separately from batter and bye/leg-bye runs. `bowler_conceded_runs` is `batter_runs + wide_runs + no_ball_runs`; byes, leg-byes, and penalty runs are excluded.
+
 **Response (`200 OK`)**:
 ```json
 {
@@ -179,15 +186,19 @@ Returns every ball event for match `:id` whose sequence number is strictly great
       "seq": 52,
       "innings": 1,
       "over": 8,
-      "ball_in_over": 2,
+      "delivery_number": 2,
+      "legal_ball_number": 2,
       "batter": "V. Kohli",
       "bowler": "M. Starc",
       "batter_runs": 4,
-      "extra_type": "none",
-      "extra_runs": 0,
+      "wide_runs": 0,
+      "no_ball_runs": 0,
+      "bye_runs": 0,
+      "leg_bye_runs": 0,
+      "penalty_runs": 0,
       "total_runs": 4,
       "bowler_conceded_runs": 4,
-      "is_legal_delivery": true,
+      "is_legal": true,
       "is_wicket": false,
       "wicket_type": null,
       "dismissed_batter": null,
@@ -202,15 +213,19 @@ Returns every ball event for match `:id` whose sequence number is strictly great
       "seq": 53,
       "innings": 1,
       "over": 8,
-      "ball_in_over": 3,
+      "delivery_number": 3,
+      "legal_ball_number": null,
       "batter": "V. Kohli",
       "bowler": "M. Starc",
       "batter_runs": 0,
-      "extra_type": "wide",
-      "extra_runs": 1,
+      "wide_runs": 1,
+      "no_ball_runs": 0,
+      "bye_runs": 0,
+      "leg_bye_runs": 0,
+      "penalty_runs": 0,
       "total_runs": 1,
       "bowler_conceded_runs": 1,
-      "is_legal_delivery": false,
+      "is_legal": false,
       "is_wicket": false,
       "wicket_type": null,
       "dismissed_batter": null,
@@ -252,7 +267,7 @@ Real-time **read-only** match stream for ball deliveries, asynchronous AI commen
 
 #### WebSocket Event Formats
 
-**1. Ball Event (`"type": "ball"`)** — *Mandatory fields: `"type": "ball"` and increasing integer `"seq"`*:
+**1. Ball Event (`"type": "ball"`)** — *Mandatory fields: `"type": "ball"` and increasing integer `"seq"` (zero-based `"over"`, `"delivery_number"`, `"legal_ball_number"`, separate run components, `"is_legal"`)*:
 ```json
 {
   "type": "ball",
@@ -260,15 +275,19 @@ Real-time **read-only** match stream for ball deliveries, asynchronous AI commen
   "seq": 54,
   "innings": 1,
   "over": 8,
-  "ball_in_over": 3,
+  "delivery_number": 4,
+  "legal_ball_number": 3,
   "batter": "V. Kohli",
   "bowler": "M. Starc",
   "batter_runs": 1,
-  "extra_type": "none",
-  "extra_runs": 0,
+  "wide_runs": 0,
+  "no_ball_runs": 0,
+  "bye_runs": 0,
+  "leg_bye_runs": 0,
+  "penalty_runs": 0,
   "total_runs": 1,
   "bowler_conceded_runs": 1,
-  "is_legal_delivery": true,
+  "is_legal": true,
   "is_wicket": false,
   "wicket_type": null,
   "dismissed_batter": null,
@@ -325,10 +344,11 @@ Submits a fan's run-bucket prediction for a specific over.
 - **Auth**: Required (`Authorization: Bearer <token>`)
 - **Authorization**: `fan` or `admin` (authenticated user).
 - **Business Rules (Enforced Server-Side & via DB Constraints)**:
+  - **Zero-Based Over Field**: Request/response field `over` is zero-based (`0` = first over, `1` = second over, `8` = ninth over, `9` = tenth over) and maps to `predictions.over_number`.
   - Valid `bucket` values: `"0-5"`, `"6-10"`, `"11+"`.
   - **One prediction per fan per over**: Enforced by `UNIQUE (match_id, user_id, innings_number, over_number)` in PostgreSQL.
-  - **Over Lock**: Predictions are locked as soon as the target over starts (i.e., rejected if `over < current_over` or `over == current_over` with `current_legal_balls_in_over > 0`, or if `innings != current_innings`).
-  - **Settlement Timing & Scoring**: Actual runs for an over are determined **only after the over is completed** (on the 6th legal delivery of `over`). Settlement runs transactionally inside the same DB transaction as that 6th legal delivery:
+  - **Over Lock**: Predictions are locked as soon as the target over starts (i.e., rejected if `over < current_over_number` or `over == current_over_number` with `current_legal_balls_in_over > 0`, or if `innings != current_innings`).
+  - **Settlement Timing & Scoring**: Actual runs for an over are determined **only after the over is completed** (on the 6th legal delivery of `over`, i.e., `is_legal = true` and `legal_ball_number == 6`). Settlement runs transactionally inside the same DB transaction as that 6th legal delivery:
     - `10` points for exact bucket match.
     - `3` points for adjacent bucket (`0-5` <-> `6-10`, or `6-10` <-> `11+`).
     - `0` points otherwise.

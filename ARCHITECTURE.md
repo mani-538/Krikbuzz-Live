@@ -150,15 +150,19 @@ erDiagram
         uuid innings_id FK
         bigint seq
         int over_number
-        int ball_in_over
+        int delivery_number
+        int legal_ball_number
         string batter_name
         string bowler_name
         int batter_runs
-        string extra_type
-        int extra_runs
+        int wide_runs
+        int no_ball_runs
+        int bye_runs
+        int leg_bye_runs
+        int penalty_runs
         int total_runs
         int bowler_conceded_runs
-        boolean is_legal_delivery
+        boolean is_legal
         boolean is_wicket
         string wicket_type
         string dismissed_batter
@@ -169,7 +173,7 @@ erDiagram
         string match_id PK
         uuid current_innings_id FK
         bigint last_seq
-        int current_over
+        int current_over_number
         int current_legal_balls_in_over
         boolean simulator_running
         string simulator_owner_id
@@ -217,9 +221,9 @@ erDiagram
 ### Key Constraints & Indexes
 - `users`: `UNIQUE (email)`, `CHECK (role IN ('fan', 'admin'))`.
 - `innings`: `UNIQUE (match_id, innings_number)`, `FOREIGN KEY (match_id) REFERENCES matches(id)`.
-- `balls`: `UNIQUE (match_id, seq)`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (innings_id) REFERENCES innings(id)`. Composite index on `(match_id, seq)` for fast replay queries (`seq > since`).
-- `match_state`: `PRIMARY KEY (match_id)`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (current_innings_id) REFERENCES innings(id)`.
-- `predictions`: `UNIQUE (match_id, user_id, innings_number, over_number)` (enforces one prediction per fan per over at the DB level), `CHECK (bucket IN ('0-5', '6-10', '11+'))`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (user_id) REFERENCES users(id)`.
+- `balls`: `UNIQUE (match_id, seq)`, `UNIQUE (innings_id, over_number, delivery_number)`, `CHECK (over_number >= 0)`, `CHECK (delivery_number >= 1)`, `CHECK (is_legal IS NOT NULL AND ((is_legal = true AND legal_ball_number IS NOT NULL AND legal_ball_number BETWEEN 1 AND 6 AND wide_runs = 0 AND no_ball_runs = 0) OR (is_legal = false AND legal_ball_number IS NULL AND ((wide_runs > 0 AND no_ball_runs = 0) OR (no_ball_runs > 0 AND wide_runs = 0))))`, and a partial unique index on `(innings_id, over_number, legal_ball_number) WHERE legal_ball_number IS NOT NULL` to prevent duplicate legal-ball positions. All six run components, `total_runs`, and `bowler_conceded_runs` must be `INTEGER NOT NULL DEFAULT 0` and non-negative. `CHECK (total_runs = batter_runs + wide_runs + no_ball_runs + bye_runs + leg_bye_runs + penalty_runs)`, `CHECK (bowler_conceded_runs = batter_runs + wide_runs + no_ball_runs)`, `CHECK (batter_runs >= 0 AND wide_runs >= 0 AND no_ball_runs >= 0 AND bye_runs >= 0 AND leg_bye_runs >= 0 AND penalty_runs >= 0 AND total_runs >= 0 AND bowler_conceded_runs >= 0)`. `CHECK (NOT (wide_runs > 0 AND no_ball_runs > 0))`, `CHECK (NOT (bye_runs > 0 AND leg_bye_runs > 0))`, and delivery-type consistency checks: legal deliveries have zero wide/no-ball runs; illegal deliveries have either wide or no-ball runs. `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (innings_id) REFERENCES innings(id)`. Composite index on `(match_id, seq)` for fast replay queries (`seq > since`), and index on `(match_id, innings_id, over_number)` for over-run aggregation.
+- `match_state`: `PRIMARY KEY (match_id)`, `CHECK (current_over_number >= 0)`, `CHECK (current_legal_balls_in_over BETWEEN 0 AND 5)`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (current_innings_id) REFERENCES innings(id)`.
+- `predictions`: `UNIQUE (match_id, user_id, innings_number, over_number)` (enforces one prediction per fan per zero-based over at the DB level), `CHECK (over_number >= 0)`, `CHECK (bucket IN ('0-5', '6-10', '11+'))`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (user_id) REFERENCES users(id)`.
 - `chat_messages`: `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (user_id) REFERENCES users(id)`. Only `approved` messages are inserted.
 - `commentaries`: `UNIQUE (ball_id)` (prevents duplicate commentary records for the same ball), `CHECK (status IN ('pending', 'processing', 'completed', 'failed'))`, `FOREIGN KEY (match_id) REFERENCES matches(id)`, `FOREIGN KEY (ball_id) REFERENCES balls(id)`. Index on `(status, locked_at)` for durable worker polling and stale-job recovery.
 
@@ -229,30 +233,45 @@ erDiagram
 
 Krikbuzz Live implements a cricket-accurate scoring model rather than a simplistic runs-only counter.
 
+### Over Numbering & Delivery Tracking
+- **Zero-Based Over Numbering**: Over numbering is zero-based across the database (`over_number`, `current_over_number`), API (`over`), simulator, and prediction logic (`0` = first over, `1` = second over, `8` = ninth over).
+- **Delivery vs. Legal Ball Numbering**:
+  - `delivery_number`: Sequential delivery attempt within the over (`1, 2, 3, ...`), including wides and no-balls.
+  - `legal_ball_number`: `1`–`6` for legal deliveries (`is_legal = true`); `NULL` for illegal deliveries (`is_legal = false`). Illegal deliveries do not increment the legal-ball count.
+
 ### Delivery Classification & Run Attribution
 
-| Delivery Type | `extra_type` | Legal Delivery? | Counts to Over (`legal_balls`)? | Total Runs Added | Batter Runs | Bowler-Conceded Runs |
+Rather than a single `extra_type`/`extra_runs` pair, `balls` stores separate non-negative run components (`batter_runs`, `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs`, `penalty_runs`) so combined events (such as a no-ball with byes or leg-byes) are represented unambiguously:
+
+| Delivery Scenario | `is_legal` | `legal_ball_number` | Counts to Over (`legal_balls`)? | Component Runs | `total_runs` | `bowler_conceded_runs` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Fair Delivery** | `none` | Yes | Yes (+1) | `batter_runs` | `batter_runs` | `batter_runs` |
-| **Wide** | `wide` | No | No (+0) | `1 + additional_wide_runs` (`extra_runs`) | `0` | `extra_runs` |
-| **No-Ball** | `no_ball` | No | No (+0) | `1 + batter_runs + bye/leg_bye_extras` | `batter_runs` | `1 + batter_runs` (no-ball penalty + bat runs) |
-| **Bye** | `bye` | Yes | Yes (+1) | `extra_runs` | `0` | `0` (team extras, not bowler) |
-| **Leg-Bye** | `leg_bye` | Yes | Yes (+1) | `extra_runs` | `0` | `0` (team extras, not bowler) |
+| **Fair Delivery** | `true` | `1`–`6` | Yes (+1) | `batter_runs >= 0`, all extras `0` | `batter_runs` | `batter_runs` |
+| **Wide** | `false` | `NULL` | No (+0) | `wide_runs >= 1` (`1` + additional wide runs), `batter_runs = 0` | `wide_runs + penalty_runs` | `wide_runs` |
+| **No-Ball (with optional bat/bye/leg-bye)** | `false` | `NULL` | No (+0) | `no_ball_runs = 1`, `batter_runs >= 0`, `bye_runs >= 0`, `leg_bye_runs >= 0` | `no_ball_runs + batter_runs + bye_runs + leg_bye_runs + penalty_runs` | `no_ball_runs + batter_runs` (no-ball penalty + bat runs; byes/leg-byes excluded) |
+| **Bye** | `true` | `1`–`6` | Yes (+1) | `bye_runs >= 1`, `batter_runs = 0` | `bye_runs + penalty_runs` | `0` (team extras, not bowler) |
+| **Leg-Bye** | `true` | `1`–`6` | Yes (+1) | `leg_bye_runs >= 1`, `batter_runs = 0` | `leg_bye_runs + penalty_runs` | `0` (team extras, not bowler) |
+
+**Run Component and Validation Rules**:
+- All six run components are non-null integers defaulting to `0`. `total_runs` must equal the sum of all six components.
+- `wide_runs` includes the base one-run wide penalty and any additional wide runs. `no_ball_runs` records the no-ball penalty separately from batter and bye/leg-bye runs.
+- A delivery cannot be both a wide and a no-ball. A delivery cannot record both byes and leg-byes. A legal delivery must have zero wide/no-ball runs; an illegal delivery must be classified as a wide or no-ball.
+- `bowler_conceded_runs = batter_runs + wide_runs + no_ball_runs`. Byes, leg-byes, and penalty runs are excluded from bowler-conceded runs under this scoring model.
+- `is_legal` must agree with `legal_ball_number`: legal deliveries have a number from `1` to `6`; illegal deliveries have `NULL`.
 
 ### Wickets, Overs & Run Rate
 - **Wickets**: `is_wicket` increments `innings.wickets` (up to 10). Wickets can occur on legal deliveries (bowled, caught, LBW, stumped, run out) or illegal deliveries (e.g., stumped on a wide, run out on a wide/no-ball).
-- **Overs Calculation**: Only legal deliveries (`is_legal_delivery = true`) increment `innings.legal_balls` and `match_state.current_legal_balls_in_over`.
+- **Overs Calculation**: Only legal deliveries (`is_legal = true`) increment `innings.legal_balls` and `match_state.current_legal_balls_in_over` (`0`–`5`).
   - `completed_overs = legal_balls // 6`
   - `balls_in_current_over = legal_balls % 6`
-  - `overs_display = f"{completed_overs}.{balls_in_current_over}"` (e.g., 14 legal balls = `2.2` overs).
-- **Over Transition**: When `current_legal_balls_in_over` reaches `6`, the over is complete: `current_over` increments by 1 and `current_legal_balls_in_over` resets to `0`.
+  - `overs_display = f"{completed_overs}.{balls_in_current_over}"` (e.g., 14 legal balls = `2.2` overs, meaning `current_over_number = 2` and `current_legal_balls_in_over = 2`).
+- **Over Transition**: When the 6th legal delivery of an over is recorded (`legal_ball_number == 6`), the over is complete: `current_over_number` increments by 1 and `current_legal_balls_in_over` resets to `0`.
 - **Run Rate**:
   - When `legal_balls == 0`: `run_rate = 0.00`.
   - When `legal_balls > 0`: `run_rate = round(total_runs / (legal_balls / 6.0), 2)`.
 
 ### Prediction Locking & Settlement
-- **Locking**: A prediction for `(innings_number, over_number)` is accepted only if `innings_number == current_innings_number` and `over_number > current_over` (or `over_number == current_over` AND `current_legal_balls_in_over == 0`, i.e., before the first ball of that over is bowled). Once the over starts, submissions for that over are rejected.
-- **Settlement Timing & Scoring**: Actual runs for an over are determined **only after the over is completed** (on the 6th legal delivery of `over_number`). Inside the same ACID DB transaction that records that 6th legal delivery, the engine sums `balls.total_runs` for `(match_id, innings_id, over_number)`, maps the sum to its actual bucket (`0-5`, `6-10`, `11+`), and awards points:
+- **Locking**: `over_number` is zero-based (`0` = first over). A prediction for `(innings_number, over_number)` is accepted only if `innings_number == current_innings_number` and `over_number > current_over_number` (or `over_number == current_over_number` AND `current_legal_balls_in_over == 0`, i.e., before the first ball of that over is bowled). Once the over starts, submissions for that over are rejected.
+- **Settlement Timing & Scoring**: Actual runs for an over are determined **only after the over is completed** (on the 6th legal delivery of `over_number`, i.e., `is_legal = true` and `legal_ball_number == 6`). Inside the same ACID DB transaction that records that 6th legal delivery, the engine sums `balls.total_runs` for `(match_id, innings_id, over_number)`, maps the sum to its actual bucket (`0-5`, `6-10`, `11+`), and awards points:
   - **Exact match**: `10` points.
   - **Adjacent bucket** (`0-5` <-> `6-10`, or `6-10` <-> `11+`): `3` points.
   - **Non-adjacent** (`0-5` vs `11+`): `0` points.
@@ -265,9 +284,9 @@ Krikbuzz Live implements a cricket-accurate scoring model rather than a simplist
 ### Monotonic Sequence Generation & Transactional Scoring
 Every ball event is processed atomically inside a single PostgreSQL transaction:
 1. Acquire a row-level lock on `match_state` (`SELECT ... FOR UPDATE WHERE match_id = :id`).
-2. Compute `next_seq = match_state.last_seq + 1` and validate/apply cricket scoring rules for `over_number` and `ball_in_over`.
+2. Compute `next_seq = match_state.last_seq + 1` and validate/apply cricket scoring rules for `over_number` (zero-based), `delivery_number`, and `legal_ball_number` (`1`–`6` if `is_legal = true`, else `NULL`).
 3. Insert the new row into `balls` with `seq = next_seq`, and insert a durable commentary outbox row into `commentaries` (`status = 'pending'`, `attempts = 0`, `ON CONFLICT (ball_id) DO NOTHING`) in the **same transaction**.
-4. Update `innings` (`total_runs`, `wickets`, `legal_balls`, `overs_display`, `run_rate`) and `match_state` (`last_seq`, `current_over`, `current_legal_balls_in_over`).
+4. Update `innings` (`total_runs`, `wickets`, `legal_balls`, `overs_display`, `run_rate`) and `match_state` (`last_seq`, `current_over_number`, `current_legal_balls_in_over` in `0`–`5`).
 5. If the ball completes an over (6th legal delivery), settle all unsettled `predictions` for that over (`WHERE scored_at IS NULL`) idempotently within the same transaction.
 6. Commit the transaction.
 7. Immediately after commit, publish the ball event to `WebSocketManager` and notify the `Background AI Worker` (via an in-memory wakeup signal; PostgreSQL remains the durable source of truth).
