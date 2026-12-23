@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     app_port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = Field(default="INFO")
     cors_origins: str = Field(default="http://localhost:5173")
+    database_url: str = Field(repr=False)
+    db_pool_size: int = Field(default=10, ge=1)
+    db_max_overflow: int = Field(default=20, ge=0)
 
     @property
     def cors_origin_list(self) -> list[str]:
