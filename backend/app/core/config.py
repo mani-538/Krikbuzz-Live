@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     database_url: str = Field(repr=False)
     db_pool_size: int = Field(default=10, ge=1)
     db_max_overflow: int = Field(default=20, ge=0)
+    jwt_secret_key: str | None = Field(default=None, repr=False)
+    jwt_algorithm: str = Field(default="HS256")
+    jwt_expire_minutes: int = Field(default=60, ge=1)
+    argon2_time_cost: int = Field(default=3, ge=1)
+    argon2_memory_cost: int = Field(default=65536, ge=8)
+    argon2_parallelism: int = Field(default=4, ge=1)
 
     @property
     def cors_origin_list(self) -> list[str]:
